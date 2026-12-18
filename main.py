@@ -1,12 +1,12 @@
 import json
 import os
 import queue
-import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import eth_up_down_snr
+from switches import CISCO, MODELS, PORT_COUNTS, SNR, validate_config
 
 
 def _get_config_path():
@@ -23,8 +23,9 @@ MAX_LOG_LINES = 3000
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("EthUpDownSnr Launcher")
-        self.root.geometry("820x720")
+        self.root.title("PoE Ethernet Test · Telnet")
+        self.closing = False
+        self.root.geometry("900x700")
 
         self.worker_thread = None
         self.stop_event = threading.Event()
@@ -45,6 +46,8 @@ class App:
             "poe_switch_host": tk.StringVar(value="10.1.65.230"),
             "username": tk.StringVar(value="infitest"),
             "password": tk.StringVar(value=""),
+            "enable_password": tk.StringVar(value=""),
+            "stack_member": tk.StringVar(value="1"),
             "device_default_ip": tk.StringVar(value="192.168.1.1"),
             "iteration_number": tk.StringVar(value="500"),
             "power_off_duration": tk.StringVar(value="10"),
@@ -55,30 +58,37 @@ class App:
 
         self.debug_snr_var = tk.BooleanVar(value=False)
 
-        row = 0
-        self._add_row(form, row, "PoE switch host", "poe_switch_host"); row += 1
-        self._add_row(form, row, "Username", "username"); row += 1
-        self._add_row(form, row, "Password", "password", show="*"); row += 1
-        self._add_row(form, row, "Device default IP", "device_default_ip"); row += 1
-        self._add_row(form, row, "Iterations", "iteration_number"); row += 1
-        self._add_row(form, row, "Power off duration (sec)", "power_off_duration"); row += 1
-        self._add_row(form, row, "Power on duration (sec)", "power_on_duration"); row += 1
-        self._add_row(form, row, "Iteration time limit (sec)", "iteration_time_limit"); row += 1
-        self._add_row(form, row, "Extra time limit (sec)", "extra_time_limit"); row += 1
+        form.columnconfigure(0, weight=1)
+        form.columnconfigure(1, weight=1)
+        left = ttk.Frame(form)
+        left.grid(row=0, column=0, sticky="nw", padx=(0, 14))
+        right = ttk.Frame(form)
+        right.grid(row=0, column=1, sticky="nw")
+        ttk.Label(left, text="Switch model").grid(row=0, column=0, sticky="w")
+        self.model_box = ttk.Combobox(left, values=list(MODELS.values()), state="readonly", width=32)
+        self.model_box.grid(row=0, column=1, sticky="w", pady=4)
+        self.model_box.bind("<<ComboboxSelected>>", self._change_model)
+        self._add_row(left, 1, "PoE switch host", "poe_switch_host")
+        self._add_row(left, 2, "Username", "username")
+        self._add_row(left, 3, "Password", "password", show="*")
+        self.cisco_fields = (
+            *self._add_row(left, 4, "Enable password", "enable_password", show="*"),
+            *self._add_row(left, 5, "Stack member", "stack_member"),
+        )
+        self.snr_fields = self._add_row(left, 4, "Device default IP", "device_default_ip")
 
-        debug_cb = ttk.Checkbutton(form, text="Debug SNR telnet output", variable=self.debug_snr_var)
-        debug_cb.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        ports_frame = ttk.LabelFrame(main, text="Ports (1-48)", padding=10)
-        ports_frame.pack(fill="x", pady=(10, 0))
-
-        self.port_vars = {}
-        for idx in range(48):
-            port_id = idx + 1
-            var = tk.BooleanVar(value=True)
-            self.port_vars[port_id] = var
-            cb = ttk.Checkbutton(ports_frame, text=str(port_id), variable=var)
-            cb.grid(row=idx // 12, column=idx % 12, sticky="w", padx=4, pady=2)
+        self._add_row(right, 0, "Iterations", "iteration_number")
+        self._add_row(right, 1, "Power off duration (sec)", "power_off_duration")
+        self._add_row(right, 2, "Power on duration (sec)", "power_on_duration")
+        self._add_row(right, 3, "Iteration time limit (sec)", "iteration_time_limit")
+        self._add_row(right, 4, "Extra time limit (sec)", "extra_time_limit")
+        ttk.Checkbutton(right, text="Debug Telnet output", variable=self.debug_snr_var).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=4)
+        self.notice = ttk.Label(form, wraplength=820)
+        self.notice.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.ports_frame = ttk.LabelFrame(main, padding=10)
+        self.ports_frame.pack(fill="x", pady=(10, 0))
+        self._select_model(SNR, range(1, 49))
 
         buttons = ttk.Frame(main)
         buttons.pack(fill="x", pady=(10, 0))
@@ -103,19 +113,53 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _add_row(self, parent, row, label, key, show=None):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
-        entry = ttk.Entry(parent, textvariable=self.vars[key], width=30, show=show or "")
-        entry.grid(row=row, column=1, sticky="w", pady=4)
+        caption = ttk.Label(parent, text=label)
+        caption.grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
+        entry = ttk.Entry(parent, textvariable=self.vars[key], width=24, show=show or "")
+        entry.grid(row=row, column=1, sticky="ew", pady=4)
+        return caption, entry
+
+    def _change_model(self, event):
+        model = list(MODELS)[self.model_box.current()]
+        if model != self.model:
+            for key in ("poe_switch_host", "username", "password", "enable_password"):
+                self.vars[key].set("")
+            self.vars["stack_member"].set("1")
+            self._select_model(model, [])
+
+    def _select_model(self, model, selected):
+        self.model = model
+        self.model_box.current(list(MODELS).index(model))
+        for field in self.cisco_fields + self.snr_fields:
+            field.grid_remove()
+        for field in (self.cisco_fields if model == CISCO else self.snr_fields):
+            field.grid()
+        self.notice.configure(text=(
+            "Cisco · MAC isolation disabled. Select test ports only. Do not use with Cisco-powered devices."
+            if model == CISCO else
+            "SNR · MAC recovery temporarily isolates all selected ports when Device default IP is set."
+        ))
+        count = PORT_COUNTS[model]
+        self.ports_frame.configure(text=f"Test ports (1–{count})")
+        for child in self.ports_frame.winfo_children():
+            child.destroy()
+        self.port_vars = {}
+        for idx in range(count):
+            port = idx + 1
+            var = tk.BooleanVar(value=port in selected)
+            self.port_vars[port] = var
+            cb = ttk.Checkbutton(self.ports_frame, text=str(port), variable=var)
+            cb.grid(row=idx // 12, column=idx % 12, sticky="w", padx=4, pady=2)
 
     def _config_from_ui(self):
         try:
             selected_ports = [p for p, v in self.port_vars.items() if v.get()]
-            return {
+            config = {
                 "devices_config": {
+                    "switch_model": self.model,
                     "poe_switch_host": self.vars["poe_switch_host"].get().strip(),
                     "username": self.vars["username"].get().strip(),
                     "password": self.vars["password"].get(),
-                    "device_default_ip": self.vars["device_default_ip"].get().strip(),
                     "ports": selected_ports,
                 },
                 "test_config": {
@@ -127,8 +171,16 @@ class App:
                 },
                 "debug_snr": bool(self.debug_snr_var.get()),
             }
+            devices = config["devices_config"]
+            if self.model == CISCO:
+                devices["enable_password"] = self.vars["enable_password"].get()
+                devices["stack_member"] = int(self.vars["stack_member"].get())
+            else:
+                devices["device_default_ip"] = self.vars["device_default_ip"].get().strip()
         except ValueError:
             raise ValueError("Numeric fields must be valid integers.")
+        validate_config(config)
+        return config
 
     def _load_config(self):
         if not os.path.exists(CONFIG_PATH):
@@ -143,36 +195,39 @@ class App:
         devices = data.get("devices_config", {})
         test = data.get("test_config", {})
 
-        if "poe_switch_host" in devices:
-            self.vars["poe_switch_host"].set(str(devices["poe_switch_host"]))
-        if "username" in devices:
-            self.vars["username"].set(str(devices["username"]))
-        if "password" in devices:
-            self.vars["password"].set(str(devices["password"]))
-        if "device_default_ip" in devices:
-            self.vars["device_default_ip"].set(str(devices["device_default_ip"]))
-
-        ports = devices.get("ports")
-        if isinstance(ports, list):
-            for port_id, var in self.port_vars.items():
-                var.set(port_id in ports)
-
-        if "iteration_number" in test:
-            self.vars["iteration_number"].set(str(test["iteration_number"]))
-        if "power_off_duration" in test:
-            self.vars["power_off_duration"].set(str(test["power_off_duration"]))
-        if "power_on_duration" in test:
-            self.vars["power_on_duration"].set(str(test["power_on_duration"]))
-        if "iteration_time_limit" in test:
-            self.vars["iteration_time_limit"].set(str(test["iteration_time_limit"]))
-        if "extra_time_limit" in test:
-            self.vars["extra_time_limit"].set(str(test["extra_time_limit"]))
+        model = devices.get("switch_model", SNR)
+        if model not in MODELS:
+            self._select_model(SNR, [])
+            messagebox.showerror("Invalid config", f"Unsupported switch model: {model}")
+            return
+        ports = devices.get("ports", list(range(1, 49)) if model == SNR else [])
+        if (not isinstance(ports, list)
+                or any(type(p) is not int or not 1 <= p <= PORT_COUNTS[model] for p in ports)
+                or len(set(ports)) != len(ports)):
+            messagebox.showerror("Invalid config", "Check the saved port selection.")
+            ports = []
+        self._select_model(model, ports)
+        if model == CISCO:
+            self.vars["poe_switch_host"].set("")
+            self.vars["username"].set("")
+        keys = ("stack_member",) if model == CISCO else ("password", "device_default_ip")
+        for key in ("poe_switch_host", "username") + keys:
+            if key in devices:
+                self.vars[key].set(str(devices[key]))
+        for key in ("iteration_number", "power_off_duration", "power_on_duration",
+                    "iteration_time_limit", "extra_time_limit"):
+            if key in test:
+                self.vars[key].set(str(test[key]))
 
         debug_snr = data.get("debug_snr")
         if isinstance(debug_snr, bool):
             self.debug_snr_var.set(debug_snr)
 
     def _save_config(self, config):
+        devices = config["devices_config"]
+        if devices["switch_model"] == CISCO:
+            saved = {k: v for k, v in devices.items() if k not in ("password", "enable_password")}
+            config = dict(config, devices_config=saved)
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
                 json.dump(config, fh, ensure_ascii=False, indent=2)
@@ -189,10 +244,6 @@ class App:
             messagebox.showerror("Invalid input", str(e))
             return
 
-        if not config["devices_config"]["ports"]:
-            messagebox.showerror("Invalid input", "Select at least one port.")
-            return
-
         self._save_config(config)
 
         self.stop_event.clear()
@@ -205,6 +256,9 @@ class App:
         )
         self.worker_thread.start()
 
+        self.model_box.configure(state="disabled")
+        for cb in self.ports_frame.winfo_children():
+            cb.configure(state="disabled")
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
 
@@ -219,9 +273,12 @@ class App:
             self.log_queue.put(f"\nError: {e}\n")
         finally:
             self.log_queue.put("\nProcess finished.\n")
-            self.root.after(0, self._reset_buttons)
+            self.log_queue.put(None)
 
     def _reset_buttons(self):
+        self.model_box.configure(state="readonly")
+        for cb in self.ports_frame.winfo_children():
+            cb.configure(state="normal")
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
 
@@ -236,7 +293,13 @@ class App:
         try:
             while True:
                 line = self.log_queue.get_nowait()
-                self._append_log(line)
+                if line is None:
+                    self._reset_buttons()
+                    if self.closing:
+                        self.root.destroy()
+                        return
+                else:
+                    self._append_log(line)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_logs)
@@ -253,7 +316,9 @@ class App:
 
     def on_close(self):
         if self.worker_thread is not None and self.worker_thread.is_alive():
-            self.stop_event.set()
+            self.closing = True
+            self.stop()
+            return
         self.root.destroy()
 
 
